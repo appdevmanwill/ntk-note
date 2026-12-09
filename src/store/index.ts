@@ -47,7 +47,6 @@ const fontValue = (label: string): string => {
 const countWords = (text: string) => text.trim() ? text.trim().split(/\s+/).length : 0;
 const countChars = (text: string) => text.length;
 
-const syncTimers: Record<string, ReturnType<typeof setTimeout>> = {};
 const activityThrottle: Record<string, number> = {};
 const NOTIFICATION_LIMIT = 300;
 
@@ -738,6 +737,7 @@ interface AppState {
 }
 
 export const useStore = create<AppState>((set, get) => {
+  const syncTimers = new Map<string, ReturnType<typeof setTimeout>>();
   // Load initial state from localStorage
   const initialNotes = loadJSON<Note[]>('ntk-notes', []);
   const initialNotebooks = loadJSON<Notebook[]>('ntk-notebooks', [defaultNotebook]);
@@ -802,6 +802,11 @@ export const useStore = create<AppState>((set, get) => {
     if (!state.uid || !state.online || state.syncQueue.length === 0) return;
 
     for (const item of [...state.syncQueue]) {
+      // A previous item can await a network response while an edit replaces
+      // another queued item. Never dispatch that obsolete operation.
+      if (get().uid !== state.uid || !get().online) return;
+      if (!get().syncQueue.some(queued => queued.id === item.id)) continue;
+      if ((item.entityType || 'note') === 'note' && syncTimers.has(item.noteId)) continue;
       const isNotebook = item.entityType === 'notebook';
       const isTeamSpace = item.entityType === 'teamSpace';
       const isNotification = item.entityType === 'notification';
@@ -874,24 +879,30 @@ export const useStore = create<AppState>((set, get) => {
     }
   };
 
+  const cancelDeferredNoteFlush = (noteId: string) => {
+    const timer = syncTimers.get(noteId);
+    if (timer !== undefined) clearTimeout(timer);
+    syncTimers.delete(noteId);
+  };
+
   const syncNoteToFirestore = (noteId: string, debounceMs = 0) => {
-    if (syncTimers[noteId]) {
-      clearTimeout(syncTimers[noteId]);
-      delete syncTimers[noteId];
-    }
+    cancelDeferredNoteFlush(noteId);
+    // Persist the intent before waiting. Closing, reloading or installing an
+    // update can end this JS session while the write is still debounced.
+    enqueueSync(noteId, 'upsert');
     if (debounceMs > 0) {
-      syncTimers[noteId] = setTimeout(() => {
-        delete syncTimers[noteId];
-        enqueueSync(noteId, 'upsert');
+      syncTimers.set(noteId, setTimeout(() => {
+        syncTimers.delete(noteId);
         void flushQueuedSync();
-      }, debounceMs);
-    } else {
-      enqueueSync(noteId, 'upsert');
-      void flushQueuedSync();
+      }, debounceMs));
+      return;
     }
+    void flushQueuedSync();
   };
 
   const deleteNoteFromFirestore = (noteId: string) => {
+    // Prevent a pending typing timer from recreating a deleted note's intent.
+    cancelDeferredNoteFlush(noteId);
     enqueueSync(noteId, 'delete');
     void flushQueuedSync();
   };
@@ -1606,7 +1617,6 @@ export const useStore = create<AppState>((set, get) => {
         });
         return { notes, tags: rebuildTags(notes) };
       });
-      persist();
       const isTextEdit = updates.title !== undefined || updates.content !== undefined;
       syncNoteToFirestore(id, (isTextEdit && !immediateSync) ? 5000 : 0);
       if (activityShared && activityMessage) {
@@ -1976,7 +1986,6 @@ export const useStore = create<AppState>((set, get) => {
           charCount: countChars(next.content),
         } : n),
       }));
-      persist();
       const isTextEdit = updates.title !== undefined || updates.content !== undefined;
       syncNoteToFirestore(noteId, (isTextEdit && !immediateSync) ? 5000 : 0);
     },
